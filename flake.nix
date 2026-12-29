@@ -1,5 +1,5 @@
 {
-  description = "Retire Finder and Spotlight on a Mac that has replacements for both";
+  description = "Scripts to turn off unwanted macOS services (Finder, Spotlight, Siri)";
 
   # The last nixpkgs release for Intel Macs as well as Apple silicon.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
@@ -12,13 +12,10 @@
         nixpkgs.lib.genAttrs [ "aarch64-darwin" "x86_64-darwin" ] (
           system: f nixpkgs.legacyPackages.${system}
         );
-    in
-    {
-      # nix run github:cognivore/deshitify-mac-scripts -- --help
-      packages = each (pkgs: {
-        default = pkgs.stdenv.mkDerivation {
-          name = "retire-finder";
-          src = ./retire-finder.rs;
+      buildScript =
+        pkgs: name: src:
+        pkgs.stdenv.mkDerivation {
+          inherit name src;
           dontUnpack = true;
           nativeBuildInputs = [ pkgs.rustc ];
           nativeCheckInputs = [
@@ -26,7 +23,7 @@
             pkgs.rustfmt
           ];
           buildPhase = ''
-            rustc --edition 2021 -O -o retire-finder $src
+            rustc --edition 2021 -O -o ${name} $src
           '';
           doCheck = true;
           checkPhase = ''
@@ -35,14 +32,29 @@
             rustc --edition 2021 --test -o tests $src && ./tests
           '';
           installPhase = ''
-            install -Dm755 -t $out/bin retire-finder
+            install -Dm755 -t $out/bin ${name}
           '';
-          meta.mainProgram = "retire-finder";
+          meta.mainProgram = name;
         };
-      });
+    in
+    {
+      # nix run github:cognivore/deshitify-mac-scripts -- --help
+      # nix run github:cognivore/deshitify-mac-scripts#retire-siri -- --help
+      packages = each (
+        pkgs:
+        let
+          retire-finder = buildScript pkgs "retire-finder" ./retire-finder.rs;
+          retire-siri = buildScript pkgs "retire-siri" ./retire-siri.rs;
+        in
+        {
+          inherit retire-finder retire-siri;
+          default = retire-finder;
+        }
+      );
 
       checks = each (pkgs: {
-        retire-finder = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        retire-finder = self.packages.${pkgs.stdenv.hostPlatform.system}.retire-finder;
+        retire-siri = self.packages.${pkgs.stdenv.hostPlatform.system}.retire-siri;
       });
 
       devShells = each (pkgs: {
