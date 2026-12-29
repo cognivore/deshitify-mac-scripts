@@ -5,15 +5,22 @@
 //!   ./retire-siri.rs --check    # change nothing; report what holds
 //!
 //! 1. Turns off Siri, Siri AI / Apple Intelligence opt-in, voice trigger, menu bar icon,
-//!    dictation, Siri data sharing, iCloud sync and Look Up suggestions in user defaults.
-//! 2. Disables the Ask Siri (164) and Type to Siri (176) keyboard shortcuts and reloads them.
-//! 3. Disables every Siri, Siri AI, CoreSpeech, VoiceShortcuts, Apple Intelligence and
+//!    dictation, Siri data sharing, iCloud sync, Look Up suggestions and Screenshot Visual
+//!    Intelligence active state in user defaults.
+//! 2. Disables the Ask Siri (164), Type to Siri (176), Ask Siri about selected area (261,
+//!    Cmd+Shift+6) and Ask Siri about active window (263, Cmd+Shift+Space) keyboard
+//!    shortcuts and reloads them.
+//! 3. Disables Screenshot Visual Intelligence / "Ask Siri" in Screenshots via macOS feature
+//!    flag overrides in `/Library/Preferences/FeatureFlags/Domain/` (takes effect on reboot;
+//!    this is the only step that asks for your password, and only when those feature flag
+//!    domains exist on this macOS version and are not already set).
+//! 4. Disables every Siri, Siri AI, CoreSpeech, VoiceShortcuts, Apple Intelligence and
 //!    suggestions LaunchAgent present on this Mac in your `gui/<uid>` launchd domain.
 //!    Works with SIP enabled and needs no `sudo`.
-//! 4. Stops running Siri processes in your current session. With SIP enabled, macOS blocks
+//! 5. Stops running Siri processes in your current session. With SIP enabled, macOS blocks
 //!    unloading already-loaded `KeepAlive` agents mid-session (such as `com.apple.campo` /
 //!    `Siri AI.app` and `com.apple.corespeechd`), so they stay away starting at your next
-//!    login or reboot.
+//!    reboot.
 //!
 //! README.md says what you lose, what stays, and how to undo it.
 
@@ -25,15 +32,18 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 const USAGE: &str = "\
-Turn off Siri, Siri AI, Apple Intelligence and their user launch agents on macOS.
+Turn off Siri, Siri AI, Apple Intelligence, Screenshot Visual Intelligence and
+their user launch agents on macOS.
 
-  retire-siri           do it, checking each step (no sudo needed)
+  retire-siri           do it, checking each step
   retire-siri --check   change nothing; report what holds
 
-Works with System Integrity Protection (SIP) enabled. Already-loaded KeepAlive
-agents (such as Siri AI.app / com.apple.campo and com.apple.corespeechd) cannot
-be unloaded mid-session while SIP is on; log out and log back in (or reboot),
-then run `retire-siri --check` to confirm none start.
+Don't put sudo in front: only the Screenshot Visual Intelligence feature-flag
+step asks for your password (and skips it if already set or absent on older
+macOS). Works with System Integrity Protection (SIP) enabled. Reboot afterwards
+so feature-flag overrides take effect and already-loaded KeepAlive agents
+(such as Siri AI.app / com.apple.campo and com.apple.corespeechd) stay unloaded,
+then run `retire-siri --check` to confirm.
 
 Note on macOS 27+: Siri AI.app (com.apple.campo) also hosts the Spotlight
 search bar. Have another launcher ready (such as McMonad) if you use Cmd+Space.";
@@ -41,9 +51,53 @@ search bar. Have another launcher ready (such as McMonad) if you use Cmd+Space."
 const DEFAULTS: &str = "/usr/bin/defaults";
 const PLUTIL: &str = "/usr/bin/plutil";
 const LAUNCHCTL: &str = "/bin/launchctl";
+const SUDO: &str = "/usr/bin/sudo";
 const ACTIVATE_SETTINGS: &str =
     "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings";
 const SYSTEM_LAUNCH_AGENTS: &str = "/System/Library/LaunchAgents";
+const SYSTEM_FEATURE_FLAGS: &str = "/System/Library/FeatureFlags/Domain";
+const LOCAL_FEATURE_FLAGS_ROOT: &str = "/Library/Preferences/FeatureFlags";
+const LOCAL_FEATURE_FLAGS: &str = "/Library/Preferences/FeatureFlags/Domain";
+const FEATURE_FLAGS_PASSWORD: &str =
+    "        Turning off Screenshot Visual Intelligence needs the password for %u: ";
+
+/// System feature flags that embed "Ask Siri" / Visual Intelligence into macOS Screenshots
+/// (`screencaptureui` and `/usr/sbin/screencapture`) and gate `com.apple.visualintelligenced`.
+/// Only domains present in `/System/Library/FeatureFlags/Domain` on this Mac are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FeatureFlag {
+    domain: &'static str,
+    feature: &'static str,
+}
+
+impl FeatureFlag {
+    fn system_plist(self) -> String {
+        format!("{SYSTEM_FEATURE_FLAGS}/{}.plist", self.domain)
+    }
+
+    fn override_plist(self) -> String {
+        format!("{LOCAL_FEATURE_FLAGS}/{}.plist", self.domain)
+    }
+
+    fn label(self) -> String {
+        format!("{}/{}", self.domain, self.feature)
+    }
+}
+
+const SCREENSHOT_FEATURE_FLAGS: &[FeatureFlag] = &[
+    FeatureFlag {
+        domain: "ScreenCapture",
+        feature: "VisualIntelligence",
+    },
+    FeatureFlag {
+        domain: "VisualIntelligence",
+        feature: "MacScreenCapture",
+    },
+    FeatureFlag {
+        domain: "Tamale",
+        feature: "DaemonEnabled",
+    },
+];
 
 /// Known Siri, Siri AI, CoreSpeech, VoiceShortcuts, Apple Intelligence and suggestions
 /// LaunchAgents under `/System/Library/LaunchAgents`. Only agents whose `.plist` exists
@@ -92,7 +146,12 @@ const DISABLED_SIRI_SHORTCUT_XML: &str = "<dict><key>enabled</key><false/><key>v
 const DISABLED_SYMBOLIC_HOTKEY_XML: &str = "<dict><key>enabled</key><false/><key>value</key><dict><key>parameters</key><array><integer>65535</integer><integer>65535</integer><integer>0</integer></array><key>type</key><string>standard</string></dict></dict>";
 
 const SIRI_SHORTCUT_KEYS: &[&str] = &["KeyboardShortcutSAE", "KeyboardShortcutPreSAE"];
-const SIRI_SYMBOLIC_HOTKEYS: &[(&str, &str)] = &[("164", "Ask Siri"), ("176", "Type to Siri")];
+const SIRI_SYMBOLIC_HOTKEYS: &[(&str, &str)] = &[
+    ("164", "Ask Siri"),
+    ("176", "Type to Siri"),
+    ("261", "Ask Siri about selected area"),
+    ("263", "Ask Siri about active window"),
+];
 
 /// A scalar `defaults` preference to write and verify.
 struct Pref {
@@ -200,6 +259,13 @@ const SCALAR_PREFS: &[Pref] = &[
         key: "AppleDictationAutoEnable",
         kind: "-int",
         write_value: "0",
+        read_value: "0",
+    },
+    Pref {
+        domain: "com.apple.screencapture",
+        key: "visual-intelligence-active",
+        kind: "-bool",
+        write_value: "false",
         read_value: "0",
     },
 ];
@@ -597,12 +663,126 @@ fn siri_hotkeys_are_off(mac: &impl Mac) -> Result<String, Failure> {
         }
     }
     if still_on.is_empty() {
-        return Ok("Ask Siri (164) and Type to Siri (176) are disabled".into());
+        return Ok(
+            "Ask Siri (164), Type to Siri (176), Screenshot Ask Siri selected area (261) and active window (263) are disabled"
+                .into(),
+        );
     }
     Err(Failure {
-        needed: "Siri keyboard shortcuts (164 and 176) to be disabled".into(),
+        needed:
+            "Siri and Screenshot Ask Siri keyboard shortcuts (164, 176, 261, 263) to be disabled"
+                .into(),
         saw: format!("still enabled or unset: {}", still_on.join(", ")),
         next: "run this without --check",
+    })
+}
+
+fn discover_present_feature_flags(mac: &impl Mac) -> Result<Vec<FeatureFlag>, Failure> {
+    let mut present = Vec::new();
+    for flag in SCREENSHOT_FEATURE_FLAGS {
+        let path = flag.system_plist();
+        if mac.run(&["/bin/test", "-f", &path], "")?.ok {
+            present.push(*flag);
+        }
+    }
+    Ok(present)
+}
+
+fn disable_screenshot_visual_intelligence(
+    mac: &impl Mac,
+    present_flags: &[FeatureFlag],
+) -> Result<(), Failure> {
+    if present_flags.is_empty() || screenshot_visual_intelligence_is_off(mac, present_flags).is_ok()
+    {
+        return Ok(()); // no need to ask for a password
+    }
+    const NEXT: &str = "enter your administrator password when prompted, then reboot";
+    must(
+        mac,
+        &[
+            SUDO,
+            "-p",
+            FEATURE_FLAGS_PASSWORD,
+            "/bin/mkdir",
+            "-p",
+            LOCAL_FEATURE_FLAGS,
+        ],
+        "",
+        NEXT,
+    )?;
+    must(
+        mac,
+        &[
+            SUDO,
+            "/bin/chmod",
+            "0755",
+            LOCAL_FEATURE_FLAGS_ROOT,
+            LOCAL_FEATURE_FLAGS,
+        ],
+        "",
+        NEXT,
+    )?;
+    for flag in present_flags {
+        let plist = flag.override_plist();
+        must(
+            mac,
+            &[
+                SUDO,
+                DEFAULTS,
+                "write",
+                &plist,
+                flag.feature,
+                "-dict",
+                "Enabled",
+                "-bool",
+                "false",
+            ],
+            "",
+            NEXT,
+        )?;
+        must(mac, &[SUDO, PLUTIL, "-convert", "xml1", &plist], "", NEXT)?;
+        must(mac, &[SUDO, "/bin/chmod", "0644", &plist], "", NEXT)?;
+    }
+    Ok(())
+}
+
+fn screenshot_visual_intelligence_is_off(
+    mac: &impl Mac,
+    present_flags: &[FeatureFlag],
+) -> Result<String, Failure> {
+    if present_flags.is_empty() {
+        return Ok("not present on this macOS version".into());
+    }
+    let mut wrong = Vec::new();
+    for flag in present_flags {
+        let plist = flag.override_plist();
+        let readable = mac.run(&["/bin/test", "-r", &plist], "")?.ok;
+        if !readable {
+            wrong.push(format!("{} (missing or not world-readable)", flag.label()));
+            continue;
+        }
+        let key_path = format!("{}.Enabled", flag.feature);
+        let ran = mac.run(
+            &[PLUTIL, "-extract", &key_path, "raw", "-o", "-", &plist],
+            "",
+        )?;
+        if !ran.ok || ran.out.trim() != "false" {
+            wrong.push(flag.label());
+        }
+    }
+    if wrong.is_empty() {
+        let labels: Vec<String> = present_flags.iter().map(|f| f.label()).collect();
+        return Ok(format!(
+            "disabled in {LOCAL_FEATURE_FLAGS}: {} (reboot to take effect)",
+            labels.join(", ")
+        ));
+    }
+    Err(Failure {
+        needed: format!(
+            "Screenshot Visual Intelligence feature flags disabled and readable in {LOCAL_FEATURE_FLAGS}"
+        ),
+        saw: format!("not disabled: {}", wrong.join(", ")),
+        next: "run this without --check, then reboot",
     })
 }
 
@@ -799,18 +979,21 @@ enum Order {
 
 type Outcome = (&'static str, Result<String, Failure>);
 
+/// Verified inputs and discovered Mac targets settled before any mutation.
+struct Plan {
+    person: Person,
+    present_agents: Vec<&'static str>,
+    present_flags: Vec<FeatureFlag>,
+    order: Order,
+}
+
 /// Runs every step even when one fails: none needs another to have worked.
-fn carry_out(
-    mac: &impl Mac,
-    person: &Person,
-    present_agents: &[&'static str],
-    order: &Order,
-) -> [Outcome; 4] {
+fn carry_out(mac: &impl Mac, plan: &Plan) -> [Outcome; 5] {
     let step = |name,
                 change: &dyn Fn() -> Result<(), Failure>,
                 check: &dyn Fn() -> Result<String, Failure>| {
         println!("  ....  {name}");
-        let changed = match order {
+        let changed = match plan.order {
             Order::Retire => change(),
             Order::Check => Ok(()),
         };
@@ -826,14 +1009,19 @@ fn carry_out(
             &|| siri_hotkeys_are_off(mac),
         ),
         step(
+            "Screenshot Visual Intelligence",
+            &|| disable_screenshot_visual_intelligence(mac, &plan.present_flags),
+            &|| screenshot_visual_intelligence_is_off(mac, &plan.present_flags),
+        ),
+        step(
             "Siri launch agents disabled",
-            &|| disable_siri_agents(mac, person, present_agents),
-            &|| siri_agents_are_disabled(mac, person, present_agents),
+            &|| disable_siri_agents(mac, &plan.person, &plan.present_agents),
+            &|| siri_agents_are_disabled(mac, &plan.person, &plan.present_agents),
         ),
         step(
             "Siri processes stopped",
-            &|| stop_siri_processes(mac, person, present_agents),
-            &|| siri_processes_are_stopped(mac, person, present_agents),
+            &|| stop_siri_processes(mac, &plan.person, &plan.present_agents),
+            &|| siri_processes_are_stopped(mac, &plan.person, &plan.present_agents),
         ),
     ]
 }
@@ -861,23 +1049,26 @@ impl Request {
 }
 
 /// Settles everything that can stop the script before it changes anything.
-fn prepare(
-    mac: &impl Mac,
-    request: &Request,
-) -> Result<(Person, Vec<&'static str>, Order), Failure> {
+fn prepare(mac: &impl Mac, request: &Request) -> Result<Plan, Failure> {
     let line = must(mac, &["/usr/bin/id", "-P"], "", "run this again")?;
     let person = Person::parse(&line).ok_or_else(|| Failure {
         needed: "to be run from your own account".into(),
         saw: "root, or an account without a home folder".into(),
-        next: "run it again without sudo; none of its steps need root",
+        next: "run it again without sudo; it asks for your password only when needed",
     })?;
     let present_agents = discover_present_agents(mac)?;
+    let present_flags = discover_present_feature_flags(mac)?;
     let order = match request {
         Request::Retire => Order::Retire,
         Request::Check => Order::Check,
         Request::Help => Order::Check,
     };
-    Ok((person, present_agents, order))
+    Ok(Plan {
+        person,
+        present_agents,
+        present_flags,
+        order,
+    })
 }
 
 struct ThisMac;
@@ -928,8 +1119,8 @@ fn main() -> ExitCode {
         Request::Help => Ok(None),
         request => prepare(&ThisMac, &request).map(Some),
     });
-    let (person, present_agents, order) = match ready {
-        Ok(Some(ready)) => ready,
+    let plan = match ready {
+        Ok(Some(plan)) => plan,
         Ok(None) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -939,7 +1130,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let outcomes = carry_out(&ThisMac, &person, &present_agents, &order);
+    let outcomes = carry_out(&ThisMac, &plan);
     println!();
     for (name, outcome) in &outcomes {
         match outcome {
@@ -963,14 +1154,18 @@ mod tests {
     struct Pretend {
         account: &'static str,
         installed_agents: Vec<&'static str>,
+        system_feature_flags: Vec<&'static str>,
         keep_alive_agents: BTreeSet<&'static str>,
         sip_enabled: bool,
+        password_given: bool,
+        passwords_asked: Cell<usize>,
         legacy_print_disabled: bool,
         fail_hotkeys: bool,
         scalar_prefs: RefCell<BTreeMap<(String, String), String>>,
         siri_shortcuts: RefCell<BTreeMap<String, bool>>,
         symbolic_hotkeys: RefCell<BTreeMap<String, bool>>,
         opt_in: RefCell<BTreeMap<String, Option<bool>>>,
+        feature_flag_overrides: RefCell<BTreeMap<String, (BTreeMap<String, bool>, bool)>>,
         disabled: RefCell<BTreeMap<String, bool>>,
         running: RefCell<BTreeSet<String>>,
         writes: Cell<usize>,
@@ -1026,14 +1221,18 @@ mod tests {
         Pretend {
             account: "someone:********:501:20::0:0:Some One:/Users/someone:/bin/zsh\n",
             installed_agents: installed,
+            system_feature_flags: vec!["ScreenCapture", "VisualIntelligence", "Tamale"],
             keep_alive_agents,
             sip_enabled: true,
+            password_given: true,
+            passwords_asked: Cell::new(0),
             legacy_print_disabled: false,
             fail_hotkeys: false,
             scalar_prefs: RefCell::new(scalar_prefs),
             siri_shortcuts: RefCell::new(siri_shortcuts),
             symbolic_hotkeys: RefCell::new(symbolic_hotkeys),
             opt_in: RefCell::new(opt_in),
+            feature_flag_overrides: RefCell::default(),
             disabled: RefCell::new(BTreeMap::from([(
                 "com.apple.Siri.agent".to_string(),
                 false,
@@ -1197,6 +1396,80 @@ mod tests {
                     }
                 }
                 ["/bin/test", "-x", ACTIVATE_SETTINGS] => say(true, ""),
+                ["/bin/test", "-f", path] => {
+                    let exists = self
+                        .system_feature_flags
+                        .iter()
+                        .any(|domain| *path == format!("{SYSTEM_FEATURE_FLAGS}/{domain}.plist"));
+                    say(exists, "")
+                }
+                ["/bin/test", "-r", path] => {
+                    let readable = self
+                        .feature_flag_overrides
+                        .borrow()
+                        .get(*path)
+                        .is_some_and(|(_, world_readable)| *world_readable);
+                    say(readable, "")
+                }
+                [PLUTIL, "-extract", key_path, "raw", "-o", "-", path] => {
+                    let feature = key_path.strip_suffix(".Enabled").unwrap_or(key_path);
+                    let map = self.feature_flag_overrides.borrow();
+                    match map.get(*path) {
+                        Some((features, true)) => match features.get(feature) {
+                            Some(true) => say(true, "true\n"),
+                            Some(false) => say(true, "false\n"),
+                            None => say(false, ""),
+                        },
+                        _ => say(false, ""),
+                    }
+                }
+                [SUDO, "-p", _, "/bin/mkdir", "-p", LOCAL_FEATURE_FLAGS] => {
+                    wrote();
+                    self.passwords_asked.set(self.passwords_asked.get() + 1);
+                    if self.password_given {
+                        say(true, "")
+                    } else {
+                        Ok(Ran {
+                            ok: false,
+                            out: String::new(),
+                            err: "sudo: a password is required".into(),
+                        })
+                    }
+                }
+                [SUDO, "/bin/chmod", "0755", LOCAL_FEATURE_FLAGS_ROOT, LOCAL_FEATURE_FLAGS] => {
+                    wrote();
+                    say(self.password_given, "")
+                }
+                [SUDO, DEFAULTS, "write", plist, feature, "-dict", "Enabled", "-bool", value] => {
+                    wrote();
+                    if !self.password_given {
+                        return say(false, "");
+                    }
+                    // Real `defaults write` creates 0600 files until `chmod 0644` runs.
+                    let mut map = self.feature_flag_overrides.borrow_mut();
+                    let entry = map
+                        .entry((*plist).to_string())
+                        .or_insert_with(|| (BTreeMap::new(), false));
+                    entry.0.insert((*feature).to_string(), *value == "true");
+                    entry.1 = false;
+                    say(true, "")
+                }
+                [SUDO, PLUTIL, "-convert", "xml1", _] => {
+                    wrote();
+                    say(self.password_given, "")
+                }
+                [SUDO, "/bin/chmod", "0644", plist] => {
+                    wrote();
+                    if !self.password_given {
+                        return say(false, "");
+                    }
+                    if let Some(entry) = self.feature_flag_overrides.borrow_mut().get_mut(*plist) {
+                        entry.1 = true;
+                        say(true, "")
+                    } else {
+                        say(false, "")
+                    }
+                }
                 [ACTIVATE_SETTINGS, "-u"] => {
                     wrote();
                     say(true, "")
@@ -1269,19 +1542,20 @@ mod tests {
         fn pause(&self) {}
     }
 
-    fn run(mac: &Pretend, words: &[&str]) -> Result<[Outcome; 4], String> {
-        let (person, present_agents, order) = Request::parse(words)
+    fn run(mac: &Pretend, words: &[&str]) -> Result<[Outcome; 5], String> {
+        let plan = Request::parse(words)
             .and_then(|request| prepare(mac, &request))
             .map_err(|failure| failure.to_string())?;
-        Ok(carry_out(mac, &person, &present_agents, &order))
+        Ok(carry_out(mac, &plan))
     }
 
-    fn statuses(outcomes: &[Outcome; 4]) -> [bool; 4] {
+    fn statuses(outcomes: &[Outcome; 5]) -> [bool; 5] {
         [
             outcomes[0].1.is_ok(),
             outcomes[1].1.is_ok(),
             outcomes[2].1.is_ok(),
             outcomes[3].1.is_ok(),
+            outcomes[4].1.is_ok(),
         ]
     }
 
@@ -1289,12 +1563,13 @@ mod tests {
     fn everything_is_done_and_verified_after_relogin() {
         let mac = pretend();
         let first = run(&mac, &[]).expect("retire runs");
-        // Under SIP, KeepAlive agents remain until the next login, and step 4 says so honestly.
-        assert_eq!(statuses(&first), [true, true, true, false]);
-        let step4_err = first[3].1.as_ref().unwrap_err().to_string();
-        assert!(step4_err.contains("com.apple.campo"), "{step4_err}");
-        assert!(step4_err.contains("com.apple.corespeechd"), "{step4_err}");
-        assert!(step4_err.contains("log out and log back in"), "{step4_err}");
+        // Under SIP, KeepAlive agents remain until the next login, and step 5 says so honestly.
+        assert_eq!(statuses(&first), [true, true, true, true, false]);
+        assert_eq!(mac.passwords_asked.get(), 1);
+        let step5_err = first[4].1.as_ref().unwrap_err().to_string();
+        assert!(step5_err.contains("com.apple.campo"), "{step5_err}");
+        assert!(step5_err.contains("com.apple.corespeechd"), "{step5_err}");
+        assert!(step5_err.contains("log out and log back in"), "{step5_err}");
 
         // opted_out_buddy must stay true; DSID, device, and auto_opt_in must become false.
         assert_eq!(
@@ -1305,14 +1580,29 @@ mod tests {
         assert_eq!(mac.opt_in.borrow().get("device"), Some(&Some(false)));
         assert_eq!(mac.opt_in.borrow().get("auto_opt_in"), Some(&Some(false)));
 
-        // After logging out and back in, launchd starts none of the disabled agents.
+        // Screenshot Ask Siri hotkeys (261 and 263) and visual-intelligence-active must be off.
+        assert_eq!(mac.symbolic_hotkeys.borrow().get("261"), Some(&false));
+        assert_eq!(mac.symbolic_hotkeys.borrow().get("263"), Some(&false));
+        assert_eq!(
+            mac.scalar_prefs
+                .borrow()
+                .get(&(
+                    "com.apple.screencapture".into(),
+                    "visual-intelligence-active".into()
+                ))
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // After logging out and back in / rebooting, launchd starts none of the disabled agents.
         mac.relogin();
         let check = run(&mac, &["--check"]).expect("check runs");
-        assert_eq!(statuses(&check), [true, true, true, true]);
+        assert_eq!(statuses(&check), [true, true, true, true, true]);
 
-        // Re-running is idempotent and succeeds completely once nothing is running.
+        // Re-running is idempotent, succeeds completely, and does not ask for a password again.
         let again = run(&mac, &[]).expect("second retire runs");
-        assert_eq!(statuses(&again), [true, true, true, true]);
+        assert_eq!(statuses(&again), [true, true, true, true, true]);
+        assert_eq!(mac.passwords_asked.get(), 1);
     }
 
     #[test]
@@ -1322,7 +1612,7 @@ mod tests {
             ..pretend()
         };
         let first = run(&mac, &[]).expect("retire runs");
-        assert_eq!(statuses(&first), [true, true, true, true]);
+        assert_eq!(statuses(&first), [true, true, true, true, true]);
         assert!(mac.running.borrow().is_empty());
     }
 
@@ -1330,13 +1620,13 @@ mod tests {
     fn check_changes_nothing() {
         let mac = pretend();
         let check = run(&mac, &["--check"]).expect("check runs");
-        assert_eq!(statuses(&check), [false, false, false, false]);
+        assert_eq!(statuses(&check), [false, false, false, false, false]);
         assert_eq!(mac.writes.get(), 0);
-        // Unretired Mac's step 4 error tells you to run without --check, not just log out.
-        let step4_err = check[3].1.as_ref().unwrap_err().to_string();
+        // Unretired Mac's step 5 error tells you to run without --check, not just log out.
+        let step5_err = check[4].1.as_ref().unwrap_err().to_string();
         assert!(
-            step4_err.contains("run this without --check"),
-            "{step4_err}"
+            step5_err.contains("run this without --check"),
+            "{step5_err}"
         );
     }
 
@@ -1369,23 +1659,55 @@ mod tests {
 
     #[test]
     fn one_failure_is_reported_and_the_rest_still_happen() {
-        let mac = Pretend {
+        let bad_hotkeys = Pretend {
             sip_enabled: false,
             fail_hotkeys: true,
             ..pretend()
         };
-        let outcomes = run(&mac, &[]).expect("runs all steps");
-        assert_eq!(statuses(&outcomes), [true, false, true, true]);
+        assert_eq!(
+            statuses(&run(&bad_hotkeys, &[]).expect("runs all steps")),
+            [true, false, true, true, true]
+        );
+        let no_password = Pretend {
+            sip_enabled: false,
+            password_given: false,
+            ..pretend()
+        };
+        assert_eq!(
+            statuses(&run(&no_password, &[]).expect("runs all steps")),
+            [true, true, false, true, true]
+        );
     }
 
     #[test]
-    fn older_macos_only_targets_agents_present_on_disk() {
+    fn unreadable_feature_flag_plist_fails_check() {
+        let mac = pretend();
+        assert_eq!(
+            statuses(&run(&mac, &[]).expect("retire runs")),
+            [true, true, true, true, false]
+        );
+        mac.relogin();
+        let sc_plist = format!("{LOCAL_FEATURE_FLAGS}/ScreenCapture.plist");
+        mac.feature_flag_overrides
+            .borrow_mut()
+            .get_mut(&sc_plist)
+            .expect("written")
+            .1 = false;
+        let check = run(&mac, &["--check"]).expect("check runs");
+        assert_eq!(statuses(&check), [true, true, false, true, true]);
+        let err = check[2].1.as_ref().unwrap_err().to_string();
+        assert!(err.contains("not world-readable"), "{err}");
+    }
+
+    #[test]
+    fn older_macos_only_targets_agents_and_flags_present_on_disk() {
         let mac = Pretend {
             installed_agents: vec![
                 "com.apple.Siri.agent",
                 "com.apple.assistantd",
                 "com.apple.corespeechd",
             ],
+            system_feature_flags: vec![],
             sip_enabled: false,
             legacy_print_disabled: true,
             running: RefCell::new(
@@ -1397,8 +1719,14 @@ mod tests {
             ..pretend()
         };
         let outcomes = run(&mac, &[]).expect("runs on older macOS");
-        assert_eq!(statuses(&outcomes), [true, true, true, true]);
+        assert_eq!(statuses(&outcomes), [true, true, true, true, true]);
+        assert_eq!(mac.passwords_asked.get(), 0);
         assert!(outcomes[2]
+            .1
+            .as_ref()
+            .unwrap()
+            .contains("not present on this macOS version"));
+        assert!(outcomes[3]
             .1
             .as_ref()
             .unwrap()

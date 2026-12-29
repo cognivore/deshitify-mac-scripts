@@ -5,13 +5,13 @@
 Scripts to turn off unwanted macOS services without disabling System Integrity Protection (SIP):
 
 - **`retire-finder`** — turns off Finder and Spotlight indexing on a Mac that has replacements for both, and keeps Finder away after a reboot.
-- **`retire-siri`** — turns off Siri, Siri AI (`Siri AI.app`), Apple Intelligence, Siri shortcuts/suggestions, and all Siri user launch agents.
+- **`retire-siri`** — turns off Siri, Siri AI (`Siri AI.app`), Apple Intelligence, Screenshot Visual Intelligence ("Ask Siri" in Screenshots), Siri shortcuts/suggestions, and all Siri user launch agents.
 
 ---
 
 ## `retire-siri`
 
-Turns off Siri, Siri AI (`com.apple.campo`), Apple Intelligence opt-in, Siri keyboard shortcuts, dictation, Siri suggestions, and every Siri-related user launch agent present on the Mac. Needs no `sudo` and works with SIP enabled.
+Turns off Siri, Siri AI (`com.apple.campo`), Apple Intelligence opt-in, Screenshot Visual Intelligence ("Ask Siri" / `Press ⌘ for Visual Intelligence` in Screenshots), Siri keyboard shortcuts, dictation, Siri suggestions, and every Siri-related user launch agent present on the Mac. Works with SIP enabled.
 
 ### Run it
 
@@ -30,16 +30,17 @@ cd deshitify-mac-scripts
 ./retire-siri.rs
 ```
 
-Don't put `sudo` in front: everything runs inside your own account and `gui/<uid>` launchd domain.
+Don't put `sudo` in front: the script asks for your password only at the Screenshot Visual Intelligence feature-flag step (and skips it if already set or absent on older macOS).
 
-It does four things, and prints `OK` or `FAIL` for each:
+It does five things, and prints `OK` or `FAIL` for each:
 
-1. Sets Siri, voice trigger, menu bar icon, lock-screen Siri, Type to Siri, dictation, Siri iCloud sync, Siri data sharing, Look Up suggestions and Apple Intelligence opt-in (including your Apple Account DSID key) to off in user defaults.
-2. Disables the Ask Siri (`164`) and Type to Siri (`176`) symbolic hotkeys and reloads keyboard shortcuts.
-3. Runs `launchctl disable` on every Siri, Siri AI, CoreSpeech, VoiceShortcuts, Apple Intelligence and suggestions LaunchAgent present in `/System/Library/LaunchAgents` for your `gui/<uid>` domain.
-4. Stops running Siri processes in the current session.
+1. Sets Siri, voice trigger, menu bar icon, lock-screen Siri, Type to Siri, dictation, Siri iCloud sync, Siri data sharing, Look Up suggestions, Screenshot Visual Intelligence active state (`com.apple.screencapture visual-intelligence-active`) and Apple Intelligence opt-in (including your Apple Account DSID key) to off in user defaults.
+2. Disables the Ask Siri (`164`), Type to Siri (`176`), Ask Siri about selected area (`261`, `Cmd+Shift+6`) and Ask Siri about active window (`263`, `Cmd+Shift+Space`) symbolic hotkeys and reloads keyboard shortcuts.
+3. Disables Screenshot Visual Intelligence (`ScreenCapture/VisualIntelligence`, `VisualIntelligence/MacScreenCapture`, and `Tamale/DaemonEnabled`) via world-readable XML feature-flag overrides in `/Library/Preferences/FeatureFlags/Domain/`. This affects everyone who uses the Mac and removes "Ask Siri" / `Press ⌘ for Visual Intelligence` from Screenshots after a reboot.
+4. Runs `launchctl disable` on every Siri, Siri AI, CoreSpeech, VoiceShortcuts, Apple Intelligence and suggestions LaunchAgent present in `/System/Library/LaunchAgents` for your `gui/<uid>` domain.
+5. Stops running Siri processes in the current session.
 
-**Log out and log back in (or reboot) afterwards.** While SIP is enabled, macOS blocks `launchctl bootout` on already-loaded system LaunchAgents, so `KeepAlive` agents (`com.apple.campo` / `Siri AI.app` and `com.apple.corespeechd`) respawn in the current session and step 4 reports them honestly until the next login. At your next login, `launchd` skips every disabled agent completely.
+**Reboot afterwards.** A reboot applies the Screenshot Visual Intelligence feature-flag overrides and clears already-loaded `KeepAlive` agents (`com.apple.campo` / `Siri AI.app` and `com.apple.corespeechd`), which macOS refuses to unload mid-session while SIP is enabled. Step 5 reports them honestly until then. After rebooting, `launchd` skips every disabled agent completely.
 
 To verify afterwards (or inspect before changing anything), use `--check`:
 
@@ -49,7 +50,8 @@ nix run github:cognivore/deshitify-mac-scripts#retire-siri -- --check
 
 ### What you lose
 
-- Siri, "Siri" / "Hey Siri" voice trigger, Type to Siri, the Siri menu bar icon, and Siri keyboard shortcuts.
+- Siri, "Siri" / "Hey Siri" voice trigger, Type to Siri, the Siri menu bar icon, and Siri keyboard shortcuts (including Screenshot "Ask Siri" shortcuts `Cmd+Shift+6` and `Cmd+Shift+Space`).
+- "Ask Siri" / Visual Intelligence inside Screenshots (`Cmd+Shift+4` / `Cmd+Shift+5` and pressing `⌘` during capture); regular screenshots and screen recordings keep working normally.
 - Apple Intelligence features (Siri AI, Writing Tools, Visual Intelligence, Genmoji, Image Playground).
 - macOS Dictation (`corespeechd`, `DictationIM`, `speechmaintenanced`).
 - Siri Suggestions (`suggestd`, `siriinferenced`) and Look Up / Spotlight web suggestions (`parsecd`; local Dictionary keeps working).
@@ -101,7 +103,11 @@ defaults delete com.apple.Siri KeyboardShortcutSAE
 defaults delete com.apple.Siri KeyboardShortcutPreSAE
 defaults delete com.apple.lookup.shared LookupSuggestionsDisabled
 defaults delete com.apple.HIToolbox AppleDictationAutoEnable
+defaults delete com.apple.screencapture visual-intelligence-active
 defaults delete com.apple.CloudSubscriptionFeatures.optIn
+sudo defaults delete /Library/Preferences/FeatureFlags/Domain/ScreenCapture.plist VisualIntelligence
+sudo defaults delete /Library/Preferences/FeatureFlags/Domain/VisualIntelligence.plist MacScreenCapture
+sudo defaults delete /Library/Preferences/FeatureFlags/Domain/Tamale.plist DaemonEnabled
 /System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u
 ```
 
